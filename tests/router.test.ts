@@ -43,20 +43,12 @@ describe("file hints", () => {
     expect(await router().hintForFile(inProject("src/plain.ts"))).toEqual({});
   });
 
-  it("shows a doc once per session, also when files are touched in parallel", async () => {
-    writeFiles(fixture.project, { "src/a.rs": "", "src/b.rs": "" });
+  it("is stateless and repeats hints when the same file is touched again", async () => {
     const session = router();
-    const files = ["src/a.rs", "src/b.rs", "src/a.rs"].map((path) => session.hintForFile(inProject(path)));
-    const texts = (await Promise.all(files)).flatMap(({ text }) => text ?? []);
-    expect(texts).toHaveLength(1);
-    expect(await session.hintForFile(inProject("src/a.rs"))).toEqual({});
-  });
-
-  it("shows it again once the session's state is reset", async () => {
-    const session = router();
-    await session.hintForFile(inProject("src/token.rs"));
-    session.restore([]);
-    expect((await session.hintForFile(inProject("src/token.rs"))).text).toContain("L1-auth#token-schema");
+    const first = await session.hintForFile(inProject("src/token.rs"));
+    const second = await session.hintForFile(inProject("src/token.rs"));
+    expect(first.text).toContain("L1-auth#token-schema");
+    expect(second.text).toEqual(first.text);
   });
 
   it("applies only global docs to files outside the project", async () => {
@@ -64,13 +56,6 @@ describe("file hints", () => {
     const { text } = await router().hintForFile(join(fixture.dir, "elsewhere/src/store/x.rs"));
     expect(text).toContain("playbook:languages/L1-rust");
     expect(text).not.toContain("project:");
-  });
-
-  it("does not point to a doc the agent has opened itself", async () => {
-    const session = router();
-    await session.hintForFile(join(fixture.playbook, "languages/L1-rust.md"));
-    const { text } = await session.hintForFile(inProject("src/token.rs"));
-    expect(text).not.toContain("L1-rust");
   });
 
   it("reports a missing binary instead of throwing", async () => {
@@ -82,38 +67,60 @@ describe("file hints", () => {
 });
 
 describe("prompt routing", () => {
-  it("offers the model top-level cards only, in one call", async () => {
+  it("offers the model all non-ephemeral docs across roots in one call", async () => {
     await router().pushForPrompt("work with other agents");
     expect(model.calls).toHaveLength(1);
     expect(model.calls[0]?.cards.map(({ name }) => name).sort()).toEqual([
       "docs/L0-app",
+      "docs/L1-auth",
+      "docs/L1-storage",
+      "languages/L1-rust",
       "page/L0-page",
       "relay/L0-relay",
+      "relay/L1-coordination",
       "subagents/L0-subagents",
     ]);
   });
 
-  it("shows cards at or above the threshold, inlining only small capability cards", async () => {
-    model.probabilities = { "relay/L0-relay": 0.9, "page/L0-page": 0.75, "subagents/L0-subagents": 0.74 };
-    const { text } = await router().pushForPrompt("coordinate, then publish a page");
-    expect(text).toContain("Call join first");
-    expect(text).toMatch(/- playbook:page\/L0-page \(\d+t\): Publish an HTML page/);
+  it("returns every match at or above threshold with scores, sorted highest-first, without capping at 3", async () => {
+    model.probabilities = {
+      "relay/L0-relay": 0.9,
+      "docs/L1-auth": 0.88,
+      "docs/L1-storage": 0.82,
+      "page/L0-page": 0.75,
+      "subagents/L0-subagents": 0.74,
+    };
+    const { text } = await router().pushForPrompt("coordinate auth storage and publish a page");
+    expect(text).toContain("- playbook:relay/L0-relay (0.90, complete):\n# Relay\n\nCall join first");
+    expect(text).toMatch(/- project:docs\/L1-auth \(0\.88, \d+t\):/);
+    expect(text).toMatch(/- project:docs\/L1-storage \(0\.82, \d+t\):/);
+    expect(text).toMatch(/- playbook:page\/L0-page \(0\.75, \d+t\): Publish an HTML page/);
     expect(text).not.toContain("Pages are published");
     expect(text).not.toContain("subagents");
+    // Verify descending score order
+    const relayPos = text?.indexOf("relay/L0-relay") ?? -1;
+    const authPos = text?.indexOf("docs/L1-auth") ?? -1;
+    const storagePos = text?.indexOf("docs/L1-storage") ?? -1;
+    const pagePos = text?.indexOf("page/L0-page") ?? -1;
+    expect(relayPos).toBeLessThan(authPos);
+    expect(authPos).toBeLessThan(storagePos);
+    expect(storagePos).toBeLessThan(pagePos);
   });
 
-  it("neither repeats a card nor asks about it again", async () => {
+  it("is stateless and reminds again on subsequent prompts", async () => {
     model.probabilities = { "relay/L0-relay": 0.9 };
     const session = router();
-    expect((await session.pushForPrompt("coordinate")).text).toContain("L0-relay");
-    expect(await session.pushForPrompt("coordinate more")).toEqual({});
-    expect(model.calls[1]?.cards.map(({ name }) => name)).not.toContain("relay/L0-relay");
+    const first = await session.pushForPrompt("coordinate");
+    const second = await session.pushForPrompt("coordinate more");
+    expect(first.text).toContain("L0-relay");
+    expect(second.text).toEqual(first.text);
+    expect(model.calls[1]?.cards.map(({ name }) => name)).toContain("relay/L0-relay");
   });
 
-  it("limits the menu and says so", async () => {
+  it("enforces the maxCards safety cap and reports it", async () => {
     const { problem } = await router({ maxCards: 2 }).pushForPrompt("anything");
     expect(model.calls[0]?.cards).toHaveLength(2);
-    expect(problem).toBe("4 cards, limit 2");
+    expect(problem).toBe("8 docs, limit 2");
   });
 
   it("gives up at the deadline when the model does not answer", async () => {
@@ -124,7 +131,7 @@ describe("prompt routing", () => {
     expect(performance.now() - started).toBeLessThan(1_000);
   });
 
-  it("carries on when the model fails, and can still show the card later", async () => {
+  it("carries on when the model fails, and works on the next prompt", async () => {
     let failing = true;
     model.probabilities = { "relay/L0-relay": 0.9 };
     const flaky: DecisionModel = {
@@ -186,12 +193,12 @@ describe("docs_read", () => {
 });
 
 describe("docs_find", () => {
-  it("ranks every doc with the model", async () => {
+  it("ranks every doc with the model and includes scores", async () => {
     model.probabilities = { "docs/L1-storage": 0.6, "docs/L1-auth": 0.8 };
     const lines = (await router().find("where does state live")).split("\n");
     expect(lines[0]).toContain("ranked by classifier");
-    expect(lines[1]).toContain("project:docs/L1-auth");
-    expect(lines[2]).toContain("project:docs/L1-storage");
+    expect(lines[1]).toMatch(/project:docs\/L1-auth \(0\.80, \d+t\)/);
+    expect(lines[2]).toMatch(/project:docs\/L1-storage \(0\.60, \d+t\)/);
     expect(lines).toHaveLength(3);
   });
 

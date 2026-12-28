@@ -12,31 +12,29 @@ It replaces the doc tables in `AGENTS.md`, which agents overlook once they are b
 
 ## When docs reach the agent
 
-| Moment | What happens | Jev calls |
+| Moment | What happens | Classifier calls |
 | --- | --- | --- |
-| `read`, `edit`, or `write` succeeds | Up to two pointers to docs that govern the file are added to the tool's result | 0 |
-| The user sends a prompt | Jev rates the top-level cards, and up to three at 0.75 or above are shown | 1, or 0 if every card has been shown or the project has not opted in |
+| `read`, `edit`, or `write` succeeds | Pointers to every doc that governs the file are added to the tool's result | 0 |
+| The user sends a prompt | The classifier rates all non-ephemeral docs (safety cap 200), and every match at 0.75 or above is shown with its score | 1, or 0 if the project has not opted in |
 | The agent calls `docs_find` | All docs are ranked | 1, or 0 if the project has not opted in |
 | The agent calls `docs_read` | Docs, sections, or code regions are returned | 0 |
 
 A pointer looks like this:
 
 ```text
-- project:docs/L1-auth#token-schema (140t): Session tokens and their refresh
+- project:docs/L1-auth#token-schema (0.92, 140t): Session tokens and their refresh
 ```
 
-A pointer is shown once per session. Opening a doc also counts, whether through `docs_read` or directly. After a compaction the model no longer sees the earlier pointers, so they may appear again.
-
-**Top-level cards** are docs with `scope: root`, `scope: L0`, or `kind: capability`, leaving out ephemeral ones. At most 40 go to Jev, capability cards first; the footer says when there were more. A capability card under 150 tokens is shown whole, because a pointer to it would cost nearly as much.
+Routing is **stateless**: there is no per-session deduplication, no `root`/`L0` filter, and no slot cap on matches above threshold. Pointers are small (~20 tokens each) and appended to the current turn, so reminding an agent on a later turn is cheap and avoids hiding docs that were ignored earlier or partially read. A capability card (`kind: capability`) under 150 tokens is shown whole, because a pointer to it would cost nearly as much.
 
 ## Parts {#parts}
 
 ```text
-pi-extension.ts     Pi events, tools, /special, session state, footer
+pi-extension.ts     Pi events, tools, /special, footer
    │       │
    │    policy.ts   which projects may use a remote classifier
    │
-router.ts           what to show, thresholds, deadlines, deduplication
+router.ts           what to show, thresholds, deadlines (stateless)
    │           │
 source.ts   classifier.ts
    │           │
@@ -91,8 +89,6 @@ Environment variables are listed in the [README](README.md#configuration).
 ## Not tested
 
 No Jev key was available. The HTTP adapter was tested against a local server that follows TypeSafe's published schema, and never against Jev itself. The question's wording, the 0.75 threshold, and the 500 ms deadline are therefore starting points. An unauthenticated request to the API took about 135 ms from this machine, which includes connecting but no model time.
-
-Restoring what was shown after a resume, a compaction, or `/tree` is tested in the router but not in a running Pi.
 
 ## Open questions and resolved defaults
 

@@ -1,4 +1,4 @@
-/** Pi glue: connects Pi's events, tools, commands, and session state to the router. */
+/** Pi glue: connects Pi's events, tools, and commands to the stateless router. */
 
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -15,37 +15,19 @@ import { isRemoteAllowed, loadPolicy, policyPath, setProjectAccess } from "./pol
 import { type Routed, Router } from "./router.ts";
 import { findProjectRoot, hasConfig, type Root, SpecialSource } from "./source.ts";
 
-/** Names the injected messages, the saved state, and the footer status. */
+/** Names the injected messages and the footer status. */
 const TYPE = "pi-special";
 const FILE_TOOLS = new Set(["read", "edit", "write"]);
 const DEFAULT_MAX_TOKENS = 4_000;
 
-interface Saved {
-  delivered: string[];
-}
-
 export default function piSpecial(pi: ExtensionAPI): void {
   let router: Router | undefined;
-  let saved = "";
   let projectDir = "";
   let policyFile = "";
   /** Why the classifier is off, if it is. */
   let classifierOff: string | undefined;
   /** Hints from calls made inside another tool, such as codemode, by the ID of that tool's call. */
   const nestedHints = new Map<string, string[]>();
-
-  const save = () => {
-    const delivered = router?.delivered ?? [];
-    if (JSON.stringify(delivered) === saved) return;
-    saved = JSON.stringify(delivered);
-    pi.appendEntry(TYPE, { delivered } satisfies Saved);
-  };
-
-  const restore = (ctx: ExtensionContext) => {
-    const delivered = deliveredOnBranch(ctx);
-    saved = JSON.stringify(delivered);
-    router?.restore(delivered);
-  };
 
   const report = (ctx: ExtensionContext, { problem }: Routed) =>
     ctx.ui.setStatus(TYPE, problem && `docs: ${problem}`);
@@ -64,14 +46,11 @@ export default function piSpecial(pi: ExtensionAPI): void {
       model,
     });
     report(ctx, { ...(problem && { problem }) });
-    restore(ctx);
   };
 
   pi.on("session_start", async (_event, ctx) => {
     await initRouter(ctx);
   });
-  pi.on("session_tree", (_event, ctx) => restore(ctx));
-  pi.on("session_compact", (_event, ctx) => restore(ctx));
 
   pi.on("before_agent_start", async (event, ctx) => {
     if (!router) return;
@@ -80,7 +59,6 @@ export default function piSpecial(pi: ExtensionAPI): void {
     const routed = await router.pushForPrompt(text, ctx.signal);
     if (routed.problem) report(ctx, routed);
     if (!routed.text) return;
-    save();
     return { message: { customType: TYPE, content: routed.text, display: true } };
   });
 
@@ -92,7 +70,6 @@ export default function piSpecial(pi: ExtensionAPI): void {
       const routed = await router.hintForFile(absolutePath(path, ctx.cwd));
       if (routed.problem) report(ctx, routed);
       if (routed.text) hints.push(routed.text);
-      save();
     }
     if (hints.length === 0) return;
     if (event.parentToolCallId) {
@@ -162,7 +139,6 @@ export default function piSpecial(pi: ExtensionAPI): void {
         content: !params.paths,
         signal,
       });
-      save();
       const cut = truncateHead(text);
       const note = cut.truncated
         ? `\n\n[Cut at ${cut.outputLines} of ${cut.totalLines} lines. Read sections instead: paths=true lists sizes.]`
@@ -221,16 +197,6 @@ function findRoots(ctx: ExtensionContext): Root[] {
   // Most people have no Playbook, so only a path that someone set is worth a warning.
   else if (configured) ctx.ui.notify(`No Playbook docs: ${playbook} has no special.conf.toml`, "warning");
   return roots;
-}
-
-/** What the model can still see: anything before the last compaction is gone, and may be shown again. */
-function deliveredOnBranch(ctx: ExtensionContext): string[] {
-  let delivered: string[] = [];
-  for (const entry of ctx.sessionManager.getBranch()) {
-    if (entry.type === "compaction") delivered = [];
-    if (entry.type === "custom" && entry.customType === TYPE) delivered = (entry.data as Saved).delivered;
-  }
-  return delivered;
 }
 
 /** Accepts what Pi's file tools accept. */

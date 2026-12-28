@@ -143,11 +143,12 @@ async function prompt(message: string, awaited = '"type":"agent_settled"'): Prom
 }
 
 it(
-  "adds the relevant card to the prompt and the governing docs to the file's result, each once",
+  "adds the relevant card to the prompt and the governing docs to the file's result, statelessly on each turn",
   async () => {
     startPi();
     await prompt("read the token file");
     expect(jevCalls).toHaveLength(1);
+    expect(JSON.stringify(chats[0])).toContain("0.95, complete");
     expect(JSON.stringify(chats[0])).toContain("Call join first");
     const result = JSON.stringify(chats[1]?.at(-1));
     expect(result).toContain("pub struct Token");
@@ -157,8 +158,8 @@ it(
     await prompt("read the token file once more");
     expect(jevCalls).toHaveLength(2);
     const last = JSON.stringify(chats.at(-1));
-    expect(last.split("Call join first")).toHaveLength(2);
-    expect(last.split("[docs for this file")).toHaveLength(2);
+    expect(last.split("Call join first")).toHaveLength(3);
+    expect(last.split("[docs for this file")).toHaveLength(3);
   },
   TIMEOUT_MS,
 );
