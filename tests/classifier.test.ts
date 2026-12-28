@@ -1,7 +1,7 @@
 /** The HTTP adapter, against a local server that answers in the format of TypeSafe's published OpenAPI schema. */
 
 import { afterEach, beforeEach, expect, it } from "bun:test";
-import { JevClient, jevConfigFromEnv } from "../src/jev.ts";
+import { JevClient, jevConfigFromEnv } from "../src/classifier.ts";
 
 const CARDS = [
   { name: "relay/L0-relay", summary: "Coordinate agents" },

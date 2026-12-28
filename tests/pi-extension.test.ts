@@ -1,11 +1,13 @@
 /** The extension in a real Pi process, with a scripted chat model and a scripted Jev on one local server. */
 
 import { afterEach, beforeEach, expect, it } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createFixture, type Fixture, SPECIAL_BIN } from "./fixture.ts";
+import { createFixture, type Fixture } from "./fixture.ts";
 
 const ROOT = join(import.meta.dir, "..");
+/** Set to test an installed copy, such as the one that Nix builds. */
+const EXTENSION = process.env.PI_SPECIAL_EXTENSION || join(ROOT, "src/pi-extension.ts");
 const TIMEOUT_MS = 30_000;
 
 const SCRIPT = 'const file = await tools.read({ path: "src/token.rs" }); return { length: file.length };';
@@ -20,7 +22,7 @@ let fixture: Fixture;
 let server: Bun.Server<undefined>;
 let chats: Message[][];
 let jevCalls: Json[];
-let pi: Bun.Subprocess<"pipe", "pipe", "inherit">;
+let pi: Bun.Subprocess<"pipe", "pipe", "inherit"> | undefined;
 let output: string;
 
 beforeEach(() => {
@@ -29,7 +31,7 @@ beforeEach(() => {
   jevCalls = [];
   output = "";
   server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: answer });
-  const agentDir = join(fixture.dir, "agent");
+  const agentDir = agentPath("");
   const provider = {
     baseUrl: `${server.url.origin}/v1`,
     api: "openai-completions",
@@ -54,44 +56,44 @@ beforeEach(() => {
     JSON.stringify({ providers: { fake: provider, typesafe: classifierProvider } }),
   );
   writeFileSync(
-    join(agentDir, "context-router.json"),
+    join(agentDir, "pi-special.json"),
     JSON.stringify({ remote: "allowlist", allow: [fixture.project] }),
   );
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultTools: ["+codemode"] }));
-  const args = [
-    "--mode",
-    "rpc",
-    "-e",
-    join(ROOT, "src/pi-extension.ts"),
-    "--provider",
-    "fake",
-    "--model",
-    "fake",
-  ];
-  pi = Bun.spawn([join(ROOT, "node_modules/.bin/pi"), ...args], {
+});
+
+const agentPath = (path: string) => join(fixture.dir, "agent", path);
+
+function startPi(env: Record<string, string> = {}): void {
+  const args = ["--mode", "rpc", "-e", EXTENSION, "--provider", "fake", "--model", "fake"];
+  const started = Bun.spawn([join(ROOT, "node_modules/.bin/pi"), ...args], {
     cwd: fixture.project,
     env: {
       ...process.env,
-      PI_CODING_AGENT_DIR: agentDir,
+      PI_CODING_AGENT_DIR: agentPath(""),
       PI_OFFLINE: "1",
-      SPECIAL_BIN,
       PLAYBOOK_DOCS: "",
       JEV_API_KEY: "",
       TYPESAFE_API_KEY: "",
+      PI_SPECIAL_CLASSIFIER: "",
+      PI_SPECIAL_POLICY: "",
+      ...env,
     },
     stdin: "pipe",
     stdout: "pipe",
     stderr: "inherit",
   });
+  pi = started;
   void (async () => {
     const decoder = new TextDecoder();
-    for await (const chunk of pi.stdout) output += decoder.decode(chunk, { stream: true });
+    for await (const chunk of started.stdout) output += decoder.decode(chunk, { stream: true });
   })();
-});
+}
 
 afterEach(async () => {
-  pi.kill("SIGKILL");
-  await pi.exited;
+  pi?.kill("SIGKILL");
+  await pi?.exited;
+  pi = undefined;
   await server.stop(true);
   fixture.remove();
 });
@@ -127,13 +129,14 @@ async function answer(request: Request): Promise<Response> {
   );
 }
 
-async function prompt(message: string): Promise<void> {
-  const settled = () => output.split('"type":"agent_settled"').length;
-  const before = settled();
-  pi.stdin.write(`${JSON.stringify({ type: "prompt", message })}\n`);
-  pi.stdin.flush();
+/** Sends a prompt or a slash command, and waits until Pi has written `awaited` once more. */
+async function prompt(message: string, awaited = '"type":"agent_settled"'): Promise<void> {
+  const seen = () => output.split(awaited).length;
+  const before = seen();
+  pi?.stdin.write(`${JSON.stringify({ type: "prompt", message })}\n`);
+  pi?.stdin.flush();
   const deadline = Date.now() + TIMEOUT_MS / 2;
-  while (settled() === before) {
+  while (seen() === before) {
     if (Date.now() > deadline) throw new Error(`Pi did not finish:\n${output}`);
     await Bun.sleep(10);
   }
@@ -142,6 +145,7 @@ async function prompt(message: string): Promise<void> {
 it(
   "adds the relevant card to the prompt and the governing docs to the file's result, each once",
   async () => {
+    startPi();
     await prompt("read the token file");
     expect(jevCalls).toHaveLength(1);
     expect(JSON.stringify(chats[0])).toContain("Call join first");
@@ -162,11 +166,45 @@ it(
 it(
   "keeps the hint out of the file a script reads, and adds it to the script's own result",
   async () => {
+    startPi();
     await prompt("read the token file in a script");
     const result = JSON.stringify(chats[1]?.at(-1));
     const { length } = await Bun.file(join(fixture.project, "src/token.rs")).text();
     expect(result).toMatch(new RegExp(`length[^0-9]+${length}[^0-9]`));
     expect(result).toContain("project:docs/L1-auth#token-schema");
+  },
+  TIMEOUT_MS,
+);
+
+it(
+  "stops asking the classifier once the project is denied",
+  async () => {
+    startPi();
+    await prompt("/special deny", "classifier denied for");
+    expect(JSON.parse(readFileSync(agentPath("pi-special.json"), "utf8"))).toEqual({
+      remote: "allowlist",
+      allow: [],
+      deny: [fixture.project],
+    });
+    await prompt("hello");
+    expect(jevCalls).toHaveLength(0);
+  },
+  TIMEOUT_MS,
+);
+
+it(
+  "warns about missing Playbook docs only when PLAYBOOK_DOCS names them",
+  async () => {
+    rmSync(fixture.playbook, { recursive: true });
+    startPi();
+    await prompt("hello");
+    expect(output).not.toContain("No Playbook docs");
+    pi?.kill("SIGKILL");
+    await pi?.exited;
+
+    startPi({ PLAYBOOK_DOCS: "/nonexistent/docs" });
+    await prompt("hello");
+    expect(output).toContain("No Playbook docs: /nonexistent/docs");
   },
   TIMEOUT_MS,
 );

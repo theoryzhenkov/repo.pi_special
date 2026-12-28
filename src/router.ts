@@ -1,10 +1,10 @@
 /** Decides which docs an agent hears about, and when. Holds one session's state; knows nothing about any harness. */
 
-import type { DecisionModel } from "./jev.ts";
-import { type Doc, pathInside, type ReadOptions, type Root, type SpecialClient } from "./special.ts";
+import type { DecisionModel } from "./classifier.ts";
+import type { DocItem, DocSource, ReadOptions } from "./source.ts";
 
 export interface RouterOptions {
-  client: SpecialClient;
+  source: DocSource;
   /** Without one, nothing is pushed per prompt and `find` ranks by keyword. */
   model?: DecisionModel | undefined;
   /** Lowest probability at which a card is pushed. */
@@ -22,11 +22,6 @@ export interface Routed {
   problem?: string;
 }
 
-export interface DocsReadOptions extends ReadOptions {
-  /** Limits linked docs only: requested targets are always returned. */
-  maxTokens?: number | undefined;
-}
-
 /** Frontmatter that marks a short doc about one tool or skill: `kind: capability`. */
 const CAPABILITY_KIND = "capability";
 /** A capability card smaller than this is shown whole, as a pointer would cost nearly as much. */
@@ -39,21 +34,10 @@ const MAX_FOUND = 8;
 const FIND_THRESHOLD = 0.3;
 const MAX_SUMMARY_CHARS = 200;
 
-interface Entry {
-  root: Root;
-  doc: Doc;
-}
-
-interface Pointer {
-  address: string;
-  tokens: number;
-  summary: string;
-}
-
 type Scores = { ok: true; scores: number[] } | { ok: false; problem: string };
 
 export class Router {
-  readonly #client: SpecialClient;
+  readonly #source: DocSource;
   readonly #model: DecisionModel | undefined;
   readonly #threshold: number;
   readonly #maxCards: number;
@@ -64,7 +48,7 @@ export class Router {
   #checkedFiles = new Set<string>();
 
   constructor(options: RouterOptions) {
-    this.#client = options.client;
+    this.#source = options.source;
     this.#model = options.model;
     this.#threshold = options.threshold ?? 0.75;
     this.#maxCards = options.maxCards ?? 40;
@@ -87,9 +71,13 @@ export class Router {
     if (this.#checkedFiles.has(file)) return {};
     this.#checkedFiles.add(file);
     try {
-      const perRoot = await Promise.all(this.#client.roots.map((root) => this.#pointersFor(root, file)));
+      const { items } = await this.#source.read({ forFile: file });
       // Filtering and marking happen without an await between them, so parallel calls cannot repeat a pointer.
-      const fresh = perRoot.flat().filter((pointer) => !this.#isDelivered(pointer.address));
+      for (const { address, depth, kind } of items) {
+        // Opening a doc directly counts as having been shown it.
+        if (depth === 0 && kind === "doc") this.#delivered.add(address);
+      }
+      const fresh = items.filter(({ address, depth }) => depth > 0 && !this.#isDelivered(address));
       const shown = fresh.slice(0, MAX_HINTED);
       if (shown.length === 0) return {};
       for (const { address } of shown) this.#delivered.add(address);
@@ -105,9 +93,9 @@ export class Router {
   async pushForPrompt(prompt: string, signal?: AbortSignal): Promise<Routed> {
     if (!this.#model || prompt.trim() === "") return {};
     try {
-      const all = (await this.#entries()).filter(({ doc }) => cardRank(doc) !== undefined);
-      all.sort((a, b) => (cardRank(a.doc) ?? 0) - (cardRank(b.doc) ?? 0));
-      const cards = all.filter((entry) => !this.#isDelivered(address(entry))).slice(0, this.#maxCards);
+      const all = (await this.#docs(signal)).filter((doc) => cardRank(doc) !== undefined);
+      all.sort((a, b) => (cardRank(a) ?? 0) - (cardRank(b) ?? 0));
+      const cards = all.filter(({ address }) => !this.#isDelivered(address)).slice(0, this.#maxCards);
       if (cards.length === 0) return {};
       const tooMany =
         all.length > this.#maxCards ? { problem: `${all.length} cards, limit ${this.#maxCards}` } : {};
@@ -117,8 +105,8 @@ export class Router {
       const chosen = byScore(cards, result.scores, this.#threshold).slice(0, MAX_PUSHED);
       if (chosen.length === 0) return tooMany;
 
-      const lines = await Promise.all(chosen.map(({ entry }) => this.#lineOrBody(entry)));
-      for (const { entry } of chosen) this.#delivered.add(address(entry));
+      const lines = await Promise.all(chosen.map(({ doc }) => this.#lineOrBody(doc)));
+      for (const { doc } of chosen) this.#delivered.add(doc.address);
       const heading = "[docs that may apply to this request; open with docs_read, ignore if they do not fit]";
       return { text: [heading, ...lines].join("\n"), ...tooMany };
     } catch (error) {
@@ -127,49 +115,32 @@ export class Router {
   }
 
   /** Reads docs, sections, or code regions by address. Throws when a target does not exist. */
-  async read(targets: string[], options: DocsReadOptions = {}): Promise<string> {
-    const perRoot = new Map<Root, string[]>();
-    for (const target of targets) {
-      const { root, path } = await this.#resolve(target);
-      perRoot.set(root, [...(perRoot.get(root) ?? []), path]);
-    }
+  async read(targets: string[], options: ReadOptions = {}): Promise<string> {
+    const { items, omitted } = await this.#source.read({ targets }, options);
     const blocks: string[] = [];
-    const omitted: string[] = [];
-    let used = 0;
-    for (const [root, paths] of perRoot) {
-      const { maxTokens } = options;
-      const result = await this.#client.read(root, paths, {
-        ...options,
-        maxTokens: maxTokens === undefined ? undefined : Math.max(0, maxTokens - used),
-      });
-      used += result.totalTokens;
-      for (const item of result.items) {
-        const name = `${root.name}:${item.target}`;
-        const header = `${name} (${item.tokens}t${item.depth > 0 ? `, linked at depth ${item.depth}` : ""})`;
-        blocks.push(item.text === undefined ? header : `=== ${header}\n${item.text.trimEnd()}`);
-        if (item.text !== undefined) this.#delivered.add(name);
-      }
-      omitted.push(...result.omitted.map((item) => `${root.name}:${item.target} (${item.tokens}t)`));
+    for (const { address, tokens, depth, text } of items) {
+      const header = `${address} (${tokens}t${depth > 0 ? `, linked at depth ${depth}` : ""})`;
+      blocks.push(text === undefined ? header : `=== ${header}\n${text.trimEnd()}`);
+      if (text !== undefined) this.#delivered.add(address);
     }
-    if (omitted.length > 0) blocks.push(`[left out by max_tokens: ${omitted.join(", ")}]`);
-    return blocks.join(options.paths ? "\n" : "\n\n");
+    if (omitted.length > 0) {
+      const names = omitted.map(({ address, tokens }) => `${address} (${tokens}t)`);
+      blocks.push(`[left out by max_tokens: ${names.join(", ")}]`);
+    }
+    return blocks.join(options.content === false ? "\n" : "\n\n");
   }
 
   /** Lists the docs that best match a query, over every doc of every root. */
   async find(query: string, signal?: AbortSignal): Promise<string> {
-    const entries = await this.#entries();
-    const keyword = keywordScores(
-      query,
-      entries.map(({ doc }) => doc),
-    );
-    const ranked = byScore(entries, keyword, 0);
+    const docs = await this.#docs(signal);
+    const ranked = byScore(docs, keywordScores(query, docs), 0);
 
-    let how = "keyword match, as no Jev key is set";
+    let how = "keyword match, as no classifier is enabled";
     if (this.#model && ranked.length > 0) {
-      const candidates = ranked.slice(0, MAX_FIND_CANDIDATES).map(({ entry }) => entry);
+      const candidates = ranked.slice(0, MAX_FIND_CANDIDATES).map(({ doc }) => doc);
       const result = await this.#score(query, candidates, this.#findDeadlineMs, signal);
       if (result.ok) {
-        return foundText("ranked by Jev", byScore(candidates, result.scores, FIND_THRESHOLD));
+        return foundText("ranked by classifier", byScore(candidates, result.scores, FIND_THRESHOLD));
       }
       how = `keyword match, as ${result.problem}`;
     }
@@ -179,62 +150,19 @@ export class Router {
     );
   }
 
-  async #entries(): Promise<Entry[]> {
-    const perRoot = await Promise.all(
-      this.#client.roots.map(async (root) => (await this.#client.index(root)).map((doc) => ({ root, doc }))),
-    );
-    return perRoot.flat().filter(({ doc }) => doc.kind === "doc");
+  async #docs(signal?: AbortSignal): Promise<DocItem[]> {
+    const { items } = await this.#source.read({ all: true }, { signal });
+    return items.filter(({ kind }) => kind === "doc");
   }
 
-  async #pointersFor(root: Root, file: string): Promise<Pointer[]> {
-    const inside = pathInside(root, file);
-    const [governing, index] = await Promise.all([
-      this.#client.docsFor(root, file),
-      this.#client.index(root),
-    ]);
-    const self = index.find((doc) => doc.path === inside);
-    // Opening a doc directly counts as having been shown it.
-    if (self?.kind === "doc") this.#delivered.add(`${root.name}:${self.path}`);
-
-    const linked: Pointer[] = [];
-    const whole: Pointer[] = [];
-    for (const doc of governing) {
-      const sections = linkedSections(doc, self, inside);
-      if (sections.length === 0) whole.push(pointer({ root, doc }));
-      for (const section of sections) {
-        linked.push({
-          ...pointer({ root, doc }),
-          address: `${root.name}:${doc.path}#${section.id}`,
-          tokens: section.tokens,
-        });
-      }
-    }
-    return [...linked, ...whole];
-  }
-
-  async #lineOrBody(entry: Entry): Promise<string> {
-    const { root, doc } = entry;
-    if (doc.meta.kind !== CAPABILITY_KIND || doc.tokens >= INLINE_BELOW_TOKENS) return line(pointer(entry));
-    const { items } = await this.#client.read(root, [doc.path]);
-    return `- ${address(entry)} (complete):\n${items[0]?.text?.trim() ?? ""}`;
-  }
-
-  async #resolve(target: string): Promise<{ root: Root; path: string }> {
-    const { roots } = this.#client;
-    const prefixed = roots.find((root) => target.startsWith(`${root.name}:`));
-    if (prefixed) return { root: prefixed, path: target.slice(prefixed.name.length + 1) };
-    const file = target.replace(/#.*$/, "").replace(/\.md$/, "");
-    for (const root of roots) {
-      if ((await this.#client.index(root)).some((doc) => doc.path === file)) return { root, path: target };
-    }
-    // Any file can be read, also one without links. `special` reports it if it does not exist.
-    const [first] = roots;
-    if (!first) throw new Error("no SPECial repository is available here");
-    return { root: first, path: target };
+  async #lineOrBody(doc: DocItem): Promise<string> {
+    if (doc.meta.kind !== CAPABILITY_KIND || doc.tokens >= INLINE_BELOW_TOKENS) return line(doc);
+    const { items } = await this.#source.read({ targets: [doc.address] });
+    return `- ${doc.address} (complete):\n${items[0]?.text?.trim() ?? ""}`;
   }
 
   /** Asks the model within a deadline that also holds for one that ignores its signal. */
-  async #score(request: string, entries: Entry[], deadlineMs: number, signal?: AbortSignal): Promise<Scores> {
+  async #score(request: string, docs: DocItem[], deadlineMs: number, signal?: AbortSignal): Promise<Scores> {
     if (!this.#model) return { ok: false, problem: "no model" };
     const controller = new AbortController();
     const abort = () => controller.abort(new Error("cancelled"));
@@ -250,12 +178,12 @@ export class Router {
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) abort();
     try {
-      const cards = entries.map((entry) => ({ name: entry.doc.path, summary: entry.doc.summary }));
+      const cards = docs.map(({ path, summary }) => ({ name: path, summary }));
       const scores = await Promise.race([this.#model.score(request, cards, controller.signal), aborted]);
-      if (scores.length !== entries.length) throw new Error("wrong number of answers");
+      if (scores.length !== docs.length) throw new Error("wrong number of answers");
       return { ok: true, scores };
     } catch (error) {
-      return { ok: false, problem: `Jev failed: ${message(error)}` };
+      return { ok: false, problem: `classifier failed: ${message(error)}` };
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", abort);
@@ -269,29 +197,16 @@ export class Router {
 }
 
 /** Order among top-level cards, or undefined for a doc that is not one. */
-function cardRank(doc: Doc): number | undefined {
+function cardRank(doc: DocItem): number | undefined {
   if (doc.meta.kind === CAPABILITY_KIND) return 0;
   if (doc.meta.scope === "root") return 1;
   if (doc.meta.scope === "L0") return 2;
   return undefined;
 }
 
-/** Sections of `doc` tied to the file by a link in either direction. */
-function linkedSections(doc: Doc, file: Doc | undefined, filePath: string | undefined): Doc["sections"] {
-  const ids = new Set<string>();
-  for (const { target } of file?.links ?? []) {
-    const [path, id] = target.split("#");
-    if (path === doc.path && id) ids.add(id);
-  }
-  for (const { target, local } of doc.links) {
-    if (local && target.split("#")[0] === filePath) ids.add(local);
-  }
-  return doc.sections.filter((section) => ids.has(section.id));
-}
-
-function byScore(entries: Entry[], scores: number[], atLeast: number): { entry: Entry; score: number }[] {
-  return entries
-    .map((entry, i) => ({ entry, score: scores[i] ?? 0 }))
+function byScore(docs: DocItem[], scores: number[], atLeast: number): { doc: DocItem; score: number }[] {
+  return docs
+    .map((doc, i) => ({ doc, score: scores[i] ?? 0 }))
     .filter(({ score }) => score >= atLeast)
     .sort((a, b) => b.score - a.score);
 }
@@ -301,7 +216,7 @@ function words(value: string): string[] {
 }
 
 /** Matches in the path count most, then the summary, then section ids. Words that many docs share count less. */
-function keywordScores(query: string, docs: Doc[]): number[] {
+function keywordScores(query: string, docs: DocItem[]): number[] {
   const fields = docs.map((doc) => [
     { weight: 3, words: words(doc.path) },
     { weight: 2, words: words(doc.summary) },
@@ -328,21 +243,13 @@ function sameStem(a: string, b: string): boolean {
   return a.length >= needed && b.length >= needed && a.slice(0, needed) === b.slice(0, needed);
 }
 
-function foundText(how: string, found: { entry: Entry }[]): string {
+function foundText(how: string, found: { doc: DocItem }[]): string {
   if (found.length === 0) return `No docs match (${how}).`;
-  const lines = found.slice(0, MAX_FOUND).map(({ entry }) => line(pointer(entry)));
+  const lines = found.slice(0, MAX_FOUND).map(({ doc }) => line(doc));
   return [`[${how}; open with docs_read]`, ...lines].join("\n");
 }
 
-const address = ({ root, doc }: Entry) => `${root.name}:${doc.path}`;
-
-const pointer = (entry: Entry): Pointer => ({
-  address: address(entry),
-  tokens: entry.doc.tokens,
-  summary: entry.doc.summary,
-});
-
-function line({ address, tokens, summary }: Pointer): string {
+function line({ address, tokens, summary }: DocItem): string {
   const flat = summary.replace(/\s+/g, " ").trim();
   const short = flat.length > MAX_SUMMARY_CHARS ? `${flat.slice(0, MAX_SUMMARY_CHARS)}…` : flat;
   return `- ${address} (${tokens}t): ${short}`;

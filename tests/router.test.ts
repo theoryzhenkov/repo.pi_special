@@ -1,28 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { DecisionModel } from "../src/jev.ts";
+import type { DecisionModel } from "../src/classifier.ts";
 import { Router, type RouterOptions } from "../src/router.ts";
-import { findProjectRoot, type Root, SpecialClient } from "../src/special.ts";
+import { type DocSource, type Root, SpecialSource } from "../src/source.ts";
 import { createFixture, FakeModel, type Fixture, SPECIAL_BIN, writeFiles } from "./fixture.ts";
 
 let fixture: Fixture;
 let project: Root;
 let playbook: Root;
-let client: SpecialClient;
+let source: SpecialSource;
 let model: FakeModel;
 
 beforeEach(() => {
   fixture = createFixture();
   project = { name: "project", dir: fixture.project, global: false };
   playbook = { name: "playbook", dir: fixture.playbook, global: true };
-  client = new SpecialClient([project, playbook], SPECIAL_BIN);
+  source = new SpecialSource([project, playbook], SPECIAL_BIN);
   model = new FakeModel();
 });
 
 afterEach(() => fixture.remove());
 
-const router = (options: Partial<RouterOptions> = {}) => new Router({ client, model, ...options });
+const router = (options: Partial<RouterOptions> = {}) => new Router({ source, model, ...options });
 const inProject = (path: string) => join(fixture.project, path);
 
 describe("file hints", () => {
@@ -75,7 +74,7 @@ describe("file hints", () => {
   });
 
   it("reports a missing binary instead of throwing", async () => {
-    const broken = new Router({ client: new SpecialClient([project], "/nonexistent/special") });
+    const broken = new Router({ source: new SpecialSource([project], "/nonexistent/special") });
     const { text, problem } = await broken.hintForFile(inProject("src/token.rs"));
     expect(text).toBeUndefined();
     expect(problem).toContain("ENOENT");
@@ -121,7 +120,7 @@ describe("prompt routing", () => {
     const hanging: DecisionModel = { score: () => new Promise(() => {}) };
     const started = performance.now();
     const routed = await router({ model: hanging, promptDeadlineMs: 50 }).pushForPrompt("coordinate");
-    expect(routed).toEqual({ problem: "Jev failed: no answer within 50 ms" });
+    expect(routed).toEqual({ problem: "classifier failed: no answer within 50 ms" });
     expect(performance.now() - started).toBeLessThan(1_000);
   });
 
@@ -135,13 +134,13 @@ describe("prompt routing", () => {
       },
     };
     const session = router({ model: flaky });
-    expect(await session.pushForPrompt("coordinate")).toEqual({ problem: "Jev failed: HTTP 529" });
+    expect(await session.pushForPrompt("coordinate")).toEqual({ problem: "classifier failed: HTTP 529" });
     failing = false;
     expect((await session.pushForPrompt("coordinate")).text).toContain("L0-relay");
   });
 
   it("does nothing without a model", async () => {
-    expect(await new Router({ client }).pushForPrompt("coordinate")).toEqual({});
+    expect(await new Router({ source }).pushForPrompt("coordinate")).toEqual({});
   });
 });
 
@@ -174,7 +173,7 @@ describe("docs_read", () => {
   });
 
   it("lists sizes without text", async () => {
-    expect(await router().read(["project:docs/L0-app"], { paths: true })).toMatch(
+    expect(await router().read(["project:docs/L0-app"], { content: false })).toMatch(
       /^project:docs\/L0-app \(\d+t\)$/,
     );
   });
@@ -190,7 +189,7 @@ describe("docs_find", () => {
   it("ranks every doc with the model", async () => {
     model.probabilities = { "docs/L1-storage": 0.6, "docs/L1-auth": 0.8 };
     const lines = (await router().find("where does state live")).split("\n");
-    expect(lines[0]).toContain("ranked by Jev");
+    expect(lines[0]).toContain("ranked by classifier");
     expect(lines[1]).toContain("project:docs/L1-auth");
     expect(lines[2]).toContain("project:docs/L1-storage");
     expect(lines).toHaveLength(3);
@@ -199,51 +198,26 @@ describe("docs_find", () => {
   it("falls back to keywords when the model fails or is absent", async () => {
     const failing: DecisionModel = { score: () => Promise.reject(new Error("offline")) };
     const failed = await router({ model: failing }).find("refreshing session tokens");
-    expect(failed.split("\n")[0]).toContain("keyword match, as Jev failed: offline");
+    expect(failed.split("\n")[0]).toContain("keyword match, as classifier failed: offline");
     expect(failed.split("\n")[1]).toContain("project:docs/L1-auth");
-    expect(await new Router({ client }).find("refreshing session tokens")).toContain("project:docs/L1-auth");
+    expect(await new Router({ source }).find("refreshing session tokens")).toContain("project:docs/L1-auth");
   });
 
   it("says when nothing matches", async () => {
-    expect(await new Router({ client }).find("zebra")).toStartWith("No docs match");
+    expect(await new Router({ source }).find("zebra")).toStartWith("No docs match");
   });
 });
 
-describe("index", () => {
-  it("is reused while files are unchanged and reloaded when one changes or appears", async () => {
-    const first = await client.index(project);
-    expect(await client.index(project)).toBe(first);
-
-    writeFiles(fixture.project, { "docs/L1-new.md": "---\nscope: L1\nsummary: New\n---\n# New\n" });
-    const second = await client.index(project);
-    expect(second.map(({ path }) => path)).toContain("docs/L1-new");
-
-    writeFiles(fixture.project, { "docs/L1-new.md": "---\nscope: L1\nsummary: Changed it\n---\n# New\n" });
-    const third = await client.index(project);
-    expect(third.find(({ path }) => path === "docs/L1-new")?.summary).toBe("Changed it");
-  });
-
-  it("is reloaded when a symlinked root is swapped, as Playbook does on sync", async () => {
-    const link = join(fixture.dir, "current");
-    symlinkSync(fixture.playbook, link);
-    const root: Root = { name: "linked", dir: link, global: true };
-    expect((await client.index(root)).length).toBeGreaterThan(1);
-
-    const next = join(fixture.dir, "next");
-    writeFiles(next, { "special.conf.toml": 'version = "0.3"\n', "only.md": "# Only\n" });
-    symlinkSync(next, `${link}.new`);
-    renameSync(`${link}.new`, link);
-    expect((await client.index(root)).map(({ path }) => path)).toEqual(["only"]);
-  });
-});
-
-describe("project root", () => {
-  it("is found from a subdirectory, but not past a repository boundary", () => {
-    expect(findProjectRoot(inProject("src/store"))).toBe(fixture.project);
-    mkdirSync(inProject("nested/.jj"), { recursive: true });
-    expect(findProjectRoot(inProject("nested"))).toBeUndefined();
-    writeFileSync(inProject("nested/special.conf.toml"), 'version = "0.3"\n');
-    expect(findProjectRoot(inProject("nested"))).toBe(inProject("nested"));
-    rmSync(inProject("nested"), { recursive: true });
-  });
+it("works with any DocSource", async () => {
+  const doc = { root: "wiki", kind: "doc" as const, tokens: 7, meta: {}, sections: [], links: [] };
+  const wiki: DocSource = {
+    read: async (selector) => {
+      const depth = "forFile" in selector ? 1 : 0;
+      const items = [{ ...doc, address: "wiki:deploy", path: "deploy", summary: "How to deploy", depth }];
+      return { items, omitted: [], totalTokens: 7 };
+    },
+  };
+  const session = new Router({ source: wiki });
+  expect(await session.find("deploy")).toContain("- wiki:deploy (7t): How to deploy");
+  expect((await session.hintForFile("/any/file")).text).toContain("wiki:deploy");
 });

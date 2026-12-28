@@ -1,4 +1,11 @@
-/** The semantic router's model: an interface the router depends on, and TypeSafe's Jev behind it. */
+/**
+ * The semantic router's model: an interface the router depends on, and two implementations. Pi's model registry
+ * is preferred, as Pi then owns keys, providers, and cost tracking. `JevClient` calls TypeSafe directly.
+ */
+
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+type ModelRegistry = ExtensionContext["modelRegistry"];
 
 export interface Card {
   name: string;
@@ -83,3 +90,66 @@ export class JevClient implements DecisionModel {
 }
 
 const questionId = (index: number) => `card_${index}`;
+
+/**
+ * The classifier that `PI_SPECIAL_CLASSIFIER` names or the best one Pi has, else Jev over HTTP if a key for it is
+ * set, else undefined.
+ */
+export async function resolveDecisionModel(
+  registry: ModelRegistry,
+  env: Record<string, string | undefined>,
+): Promise<DecisionModel | undefined> {
+  const spec = env.PI_SPECIAL_CLASSIFIER?.trim();
+  let model = spec ? lookupClassifierSpec(registry, spec) : undefined;
+  if (!model) {
+    const available = await registry.getAvailableOfType("classifier");
+    model =
+      available.find((m) => m.provider === "typesafe" && m.id === DEFAULT_MODEL) ??
+      available.find((m) => m.provider === "typesafe" && m.id === "jev-latest") ??
+      available.find((m) => m.provider === "typesafe") ??
+      available[0];
+  }
+  if (model) return piClassifier(registry, model);
+  const jev = jevConfigFromEnv(env);
+  return jev ? new JevClient(jev) : undefined;
+}
+
+function lookupClassifierSpec(registry: ModelRegistry, spec: string) {
+  const slash = spec.indexOf("/");
+  if (slash <= 0 || slash === spec.length - 1) return undefined;
+  return registry.getModelOfType("classifier", spec.slice(0, slash), spec.slice(slash + 1));
+}
+
+/** Asks a classifier from Pi's registry one yes/no question per card, in a single call. */
+export function piClassifier(
+  registry: ModelRegistry,
+  model: Parameters<ModelRegistry["classify"]>[0],
+): DecisionModel {
+  return {
+    async score(request, cards, signal) {
+      const questions = Object.fromEntries(
+        cards.map((card, i) => [
+          questionId(i),
+          {
+            type: "bool" as const,
+            instructions: `Should a coding agent consult document "${card.name}" (${card.summary}) before working on request?`,
+            criteria: CRITERIA,
+          },
+        ]),
+      );
+      const result = await registry.classify(
+        model,
+        { state: { request: request.slice(0, MAX_REQUEST_CHARS) }, questions },
+        { signal },
+      );
+      if (result.stopReason !== "stop") throw new Error(result.errorMessage || result.stopReason);
+      return cards.map((_, i) => {
+        const answer = result.answers[questionId(i)];
+        if (answer?.type !== "bool" || !(answer.probability >= 0 && answer.probability <= 1)) {
+          throw new Error("unexpected answer format");
+        }
+        return answer.probability;
+      });
+    },
+  };
+}

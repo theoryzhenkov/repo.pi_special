@@ -3,7 +3,7 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { Card, DecisionModel } from "../src/jev.ts";
+import type { Card, DecisionModel } from "../src/classifier.ts";
 
 export const SPECIAL_BIN = process.env.SPECIAL_BIN ?? "special";
 
@@ -115,7 +115,7 @@ export interface Fixture {
 }
 
 export function createFixture(): Fixture {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "context-router-")));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-special-")));
   const playbook = join(dir, "agent", "docs");
   const project = join(dir, "project");
   writeFiles(playbook, PLAYBOOK);

@@ -7,7 +7,7 @@ import { isRemoteAllowed, loadPolicy, policyPath, setProjectAccess } from "../sr
 let dir: string;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "context-router-policy-"));
+  dir = mkdtempSync(join(tmpdir(), "pi-special-policy-"));
 });
 
 afterEach(() => {

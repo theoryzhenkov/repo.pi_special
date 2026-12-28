@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "context-router-prototype",
+      "name": "pi-special",
       "devDependencies": {
         "@biomejs/biome": "^2.0.0",
         "@earendil-works/pi-coding-agent": "1.12.0",

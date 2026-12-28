@@ -1,8 +1,10 @@
 {
-  "name": "context-router",
+  "name": "pi-special",
   "version": "0.1.0",
   "private": true,
-  "description": "Routes Playbook and project SPECial docs into a coding agent's context",
+  "description": "Pi extension that routes SPECial docs into a coding agent's context",
+  "license": "MIT",
+  "repository": "github:theoryzhenkov/repo.pi_special",
   "type": "module",
   "pi": {
     "extensions": [

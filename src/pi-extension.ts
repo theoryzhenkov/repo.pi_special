@@ -1,4 +1,4 @@
-/** Pi glue: connects Pi's events, tools, per-project policy, and modelRegistry.classify() to the router. */
+/** Pi glue: connects Pi's events, tools, commands, and session state to the router. */
 
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -9,27 +9,22 @@ import {
   truncateHead,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { type Card, type DecisionModel, JevClient, jevConfigFromEnv } from "./jev.ts";
+import { resolveDecisionModel } from "./classifier.ts";
+import { DEFAULT_SPECIAL_BIN } from "./default-bin.ts";
 import { isRemoteAllowed, loadPolicy, policyPath, setProjectAccess } from "./policy.ts";
 import { type Routed, Router } from "./router.ts";
-import { findProjectRoot, hasConfig, type Root, SpecialClient } from "./special.ts";
+import { findProjectRoot, hasConfig, type Root, SpecialSource } from "./source.ts";
 
 /** Names the injected messages, the saved state, and the footer status. */
-const TYPE = "context-router";
+const TYPE = "pi-special";
 const FILE_TOOLS = new Set(["read", "edit", "write"]);
 const DEFAULT_MAX_TOKENS = 4_000;
-const MAX_REQUEST_CHARS = 16_000;
-
-const BOOL_CRITERIA = {
-  true: "The request uses, changes, or asks about something that the document covers",
-  false: "The document is about something else, or shares only general vocabulary with the request",
-};
 
 interface Saved {
   delivered: string[];
 }
 
-export default function contextRouter(pi: ExtensionAPI): void {
+export default function piSpecial(pi: ExtensionAPI): void {
   let router: Router | undefined;
   let saved = "";
   let projectDir = "";
@@ -55,12 +50,12 @@ export default function contextRouter(pi: ExtensionAPI): void {
 
   const initRouter = async (ctx: ExtensionContext) => {
     projectDir = findProjectRoot(ctx.cwd) ?? resolve(ctx.cwd);
-    policyFile = process.env.CONTEXT_ROUTER_POLICY || policyPath(getAgentDir());
+    policyFile = process.env.PI_SPECIAL_POLICY || policyPath(getAgentDir());
     const policy = loadPolicy(policyFile);
     const access = isRemoteAllowed(policy, projectDir);
-    const model = access.allowed ? await resolveDecisionModel(ctx, process.env) : undefined;
+    const model = access.allowed ? await resolveDecisionModel(ctx.modelRegistry, process.env) : undefined;
     router = new Router({
-      client: new SpecialClient(findRoots(ctx), process.env.SPECIAL_BIN || "special"),
+      source: new SpecialSource(findRoots(ctx), process.env.SPECIAL_BIN || DEFAULT_SPECIAL_BIN),
       model,
     });
     ctx.ui.setStatus(TYPE, access.allowed ? undefined : `docs: ${access.reason}`);
@@ -108,20 +103,23 @@ export default function contextRouter(pi: ExtensionAPI): void {
   });
   pi.on("agent_end", () => nestedHints.clear());
 
-  pi.registerCommand("context-router", {
+  pi.registerCommand("special", {
     description: "Allow, deny, or inspect remote classifier routing for this project",
     handler: async (args, ctx) => {
       const cmd = args.trim().toLowerCase() || "status";
       if (cmd === "allow" || cmd === "deny") {
         setProjectAccess(policyFile, projectDir, cmd);
         await initRouter(ctx);
-        ctx.ui.notify(`context-router: ${cmd}ed classifier for ${projectDir}`, "info");
+        ctx.ui.notify(
+          `pi-special: classifier ${cmd === "allow" ? "allowed" : "denied"} for ${projectDir}`,
+          "info",
+        );
         return;
       }
       const policy = loadPolicy(policyFile);
       const access = isRemoteAllowed(policy, projectDir);
       ctx.ui.notify(
-        `context-router (${projectDir}): ${access.allowed ? "enabled" : access.reason} [policy: ${policyFile}]`,
+        `pi-special (${projectDir}): ${access.allowed ? "enabled" : access.reason} [policy: ${policyFile}]`,
         "info",
       );
     },
@@ -156,7 +154,7 @@ export default function contextRouter(pi: ExtensionAPI): void {
       const text = await router.read(params.targets, {
         depth: params.depth,
         maxTokens: params.max_tokens ?? DEFAULT_MAX_TOKENS,
-        paths: params.paths,
+        content: !params.paths,
         signal,
       });
       save();
@@ -206,79 +204,17 @@ function extractTriggerText(
   return undefined;
 }
 
-/**
- * Resolve a classifier model from Pi's modelRegistry first so Pi owns keys, providers, and cost tracking.
- * Falls back to direct JevClient when JEV_API_KEY is explicitly configured and no Pi classifier is available.
- */
-async function resolveDecisionModel(
-  ctx: ExtensionContext,
-  env: Record<string, string | undefined>,
-): Promise<DecisionModel | undefined> {
-  const registry = ctx.modelRegistry;
-  const spec = env.CONTEXT_ROUTER_CLASSIFIER?.trim();
-  let model = spec ? lookupClassifierSpec(registry, spec) : undefined;
-
-  if (!model) {
-    const available = await registry.getAvailableOfType("classifier");
-    model =
-      available.find((m) => m.provider === "typesafe" && m.id === "jev-1.16.0") ??
-      available.find((m) => m.provider === "typesafe" && m.id === "jev-latest") ??
-      available.find((m) => m.provider === "typesafe") ??
-      available[0];
-  }
-
-  if (model) {
-    const selected = model;
-    return {
-      async score(request: string, cards: Card[], signal: AbortSignal): Promise<number[]> {
-        const questions = Object.fromEntries(
-          cards.map((card, i) => [
-            `card_${i}`,
-            {
-              type: "bool" as const,
-              instructions: `Should a coding agent consult document "${card.name}" (${card.summary}) before working on request?`,
-              criteria: BOOL_CRITERIA,
-            },
-          ]),
-        );
-        const result = await registry.classify(
-          selected,
-          { state: { request: request.slice(0, MAX_REQUEST_CHARS) }, questions },
-          { signal },
-        );
-        if (result.stopReason !== "stop") {
-          throw new Error(result.errorMessage || result.stopReason);
-        }
-        return cards.map((_, i) => {
-          const ans = result.answers[`card_${i}`];
-          if (ans?.type !== "bool" || !(ans.probability >= 0 && ans.probability <= 1)) {
-            throw new Error("unexpected answer format");
-          }
-          return ans.probability;
-        });
-      },
-    };
-  }
-
-  const jev = jevConfigFromEnv(env);
-  return jev ? new JevClient(jev) : undefined;
-}
-
-function lookupClassifierSpec(registry: ExtensionContext["modelRegistry"], spec: string) {
-  const slash = spec.indexOf("/");
-  if (slash <= 0 || slash === spec.length - 1) return undefined;
-  return registry.getModelOfType("classifier", spec.slice(0, slash), spec.slice(slash + 1));
-}
-
 /** The project's docs come first, so that they win when an address without a prefix fits both. */
 function findRoots(ctx: ExtensionContext): Root[] {
   const roots: Root[] = [];
   const project = findProjectRoot(ctx.cwd);
   // Summaries go into the prompt unasked, so an untrusted folder does not get to supply them.
   if (project && ctx.isProjectTrusted()) roots.push({ name: "project", dir: project, global: false });
-  const playbook = process.env.PLAYBOOK_DOCS || join(getAgentDir(), "docs");
+  const configured = process.env.PLAYBOOK_DOCS;
+  const playbook = configured || join(getAgentDir(), "docs");
   if (hasConfig(playbook)) roots.push({ name: "playbook", dir: playbook, global: true });
-  else ctx.ui.notify(`No Playbook docs: ${playbook} has no special.conf.toml`, "warning");
+  // Most people have no Playbook, so only a path that someone set is worth a warning.
+  else if (configured) ctx.ui.notify(`No Playbook docs: ${playbook} has no special.conf.toml`, "warning");
   return roots;
 }
 
