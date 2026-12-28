@@ -5,9 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Card, DecisionModel } from "../src/jev.ts";
 
-export const SPECIAL_BIN =
-  process.env.SPECIAL_BIN ??
-  "/Users/theor/local/special/prj.special/.workspaces/repo.special-v03/cli/target/debug/special";
+export const SPECIAL_BIN = process.env.SPECIAL_BIN ?? "special";
 
 const CONFIG = 'version = "0.3"\nprofile = "standard"\n';
 
