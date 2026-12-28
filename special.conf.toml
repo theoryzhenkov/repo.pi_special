@@ -1,0 +1,4 @@
+version = "0.3"
+root = "DESIGN"
+paths = ["README.md", "DESIGN.md"]
+code_paths = ["src"]
