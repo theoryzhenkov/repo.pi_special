@@ -81,7 +81,7 @@ Restoring what was shown after a resume, a compaction, or `/tree` is tested in t
 ## Open questions and resolved defaults
 
 - **Classifier backend (resolved):** The Pi extension uses `ctx.modelRegistry.classify()` (preferring `typesafe/jev-1.16.0`, then `typesafe/jev-latest`, then any available classifier in Pi's registry, or `CONTEXT_ROUTER_CLASSIFIER=<provider>/<model>`). Pi owns credentials, provider switching, and cost tracking. `JevClient` stays as an optional fallback (when `JEV_API_KEY` is explicitly set) and for a future standalone MCP server.
-- **Data boundary (resolved):** Prompts and trusted-project summaries go to Pi's configured classifier; untrusted projects supply no docs.
-- **Turn scope (resolved):** Route user prompts only (`event.messageType === "user"`), skipping relay-triggered turns for now.
-- **Repository name (resolved):** `repo.context_router`.
-- **Calibration (next):** Start at `0.75` and `500 ms` deadline (`2 s` for `docs_find`), then label ~50 real session prompts to tune the threshold before deleting the static `AGENTS.md` doc table.
+- **Data boundary (resolved):** Per-project opt-in via `~/.pi/agent/context-router.json` (`/context-router allow|deny|status`, default `remote: "allowlist"`). Checked once on session start (zero per-turn overhead). Untrusted projects supply no project docs.
+- **Turn scope (resolved):** Routes both user prompts (`messageType === "user"`) and custom/relay-triggered turns (`messageType === "custom"`, excluding `context-router`'s own messages).
+- **Repository name (resolved):** `repo.context_router` (core router, SPECial client, and Jev client are harness-agnostic; only `src/pi-extension.ts` imports Pi).
+- **Calibration (next):** Label ~50 past prompts locally (kept outside this public repo in `drafts/eval/`) to tune the threshold cleanly without `AGENTS.md` doc-table contamination.

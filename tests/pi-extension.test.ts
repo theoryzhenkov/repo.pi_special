@@ -53,6 +53,10 @@ beforeEach(() => {
     join(agentDir, "models.json"),
     JSON.stringify({ providers: { fake: provider, typesafe: classifierProvider } }),
   );
+  writeFileSync(
+    join(agentDir, "context-router.json"),
+    JSON.stringify({ remote: "allowlist", allow: [fixture.project] }),
+  );
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultTools: ["+codemode"] }));
   const args = [
     "--mode",

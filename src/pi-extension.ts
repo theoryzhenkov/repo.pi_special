@@ -1,4 +1,4 @@
-/** Pi glue: connects Pi's events, tools, and modelRegistry.classify() to the router. Decisions about docs belong in router.ts. */
+/** Pi glue: connects Pi's events, tools, per-project policy, and modelRegistry.classify() to the router. */
 
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -10,6 +10,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { type Card, type DecisionModel, JevClient, jevConfigFromEnv } from "./jev.ts";
+import { isRemoteAllowed, loadPolicy, policyPath, setProjectAccess } from "./policy.ts";
 import { type Routed, Router } from "./router.ts";
 import { findProjectRoot, hasConfig, type Root, SpecialClient } from "./special.ts";
 
@@ -31,6 +32,8 @@ interface Saved {
 export default function contextRouter(pi: ExtensionAPI): void {
   let router: Router | undefined;
   let saved = "";
+  let projectDir = "";
+  let policyFile = "";
   /** Hints from calls made inside another tool, such as codemode, by the ID of that tool's call. */
   const nestedHints = new Map<string, string[]>();
 
@@ -50,21 +53,32 @@ export default function contextRouter(pi: ExtensionAPI): void {
   const report = (ctx: ExtensionContext, { problem }: Routed) =>
     ctx.ui.setStatus(TYPE, problem && `docs: ${problem}`);
 
-  pi.on("session_start", async (_event, ctx) => {
-    const model = await resolveDecisionModel(ctx, process.env);
+  const initRouter = async (ctx: ExtensionContext) => {
+    projectDir = findProjectRoot(ctx.cwd) ?? resolve(ctx.cwd);
+    policyFile = process.env.CONTEXT_ROUTER_POLICY || policyPath(getAgentDir());
+    const policy = loadPolicy(policyFile);
+    const access = isRemoteAllowed(policy, projectDir);
+    const model = access.allowed ? await resolveDecisionModel(ctx, process.env) : undefined;
     router = new Router({
       client: new SpecialClient(findRoots(ctx), process.env.SPECIAL_BIN || "special"),
       model,
     });
+    ctx.ui.setStatus(TYPE, access.allowed ? undefined : `docs: ${access.reason}`);
     restore(ctx);
+  };
+
+  pi.on("session_start", async (_event, ctx) => {
+    await initRouter(ctx);
   });
   pi.on("session_tree", (_event, ctx) => restore(ctx));
   pi.on("session_compact", (_event, ctx) => restore(ctx));
 
   pi.on("before_agent_start", async (event, ctx) => {
-    if (!router || event.messageType !== "user") return;
-    const routed = await router.pushForPrompt(event.prompt, ctx.signal);
-    report(ctx, routed);
+    if (!router) return;
+    const text = extractTriggerText(event);
+    if (!text) return;
+    const routed = await router.pushForPrompt(text, ctx.signal);
+    if (routed.problem) report(ctx, routed);
     if (!routed.text) return;
     save();
     return { message: { customType: TYPE, content: routed.text, display: true } };
@@ -93,6 +107,25 @@ export default function contextRouter(pi: ExtensionAPI): void {
     };
   });
   pi.on("agent_end", () => nestedHints.clear());
+
+  pi.registerCommand("context-router", {
+    description: "Allow, deny, or inspect remote classifier routing for this project",
+    handler: async (args, ctx) => {
+      const cmd = args.trim().toLowerCase() || "status";
+      if (cmd === "allow" || cmd === "deny") {
+        setProjectAccess(policyFile, projectDir, cmd);
+        await initRouter(ctx);
+        ctx.ui.notify(`context-router: ${cmd}ed classifier for ${projectDir}`, "info");
+        return;
+      }
+      const policy = loadPolicy(policyFile);
+      const access = isRemoteAllowed(policy, projectDir);
+      ctx.ui.notify(
+        `context-router (${projectDir}): ${access.allowed ? "enabled" : access.reason} [policy: ${policyFile}]`,
+        "info",
+      );
+    },
+  });
 
   pi.registerTool({
     name: "docs_read",
@@ -151,6 +184,26 @@ export default function contextRouter(pi: ExtensionAPI): void {
       return { content: [{ type: "text", text }], details: undefined };
     },
   });
+}
+
+/** Extract prompt text from user prompts and custom turns (e.g. relay/mcp-events deliveries). */
+function extractTriggerText(
+  event:
+    | { messageType: "user"; prompt: string }
+    | { messageType: "custom"; message: { customType: string; content: unknown } },
+): string | undefined {
+  if (event.messageType === "user") return event.prompt;
+  if (event.message.customType === TYPE) return undefined;
+  const content = event.message.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    const parts = content
+      .filter((b): b is { type: string; text?: string } => typeof b === "object" && b !== null)
+      .map((b) => (b.type === "text" && typeof b.text === "string" ? b.text : ""))
+      .filter(Boolean);
+    return parts.length > 0 ? parts.join("\n") : undefined;
+  }
+  return undefined;
 }
 
 /**

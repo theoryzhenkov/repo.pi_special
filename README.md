@@ -5,7 +5,8 @@ Pi extension and routing core that surfaces relevant Playbook and project SPECia
 ## How it works
 
 - **On `read` / `edit` / `write`:** queries `special ls --for <file>` (zero classifier calls) and appends up to two 1-line doc pointers to the tool result, once per session.
-- **On each user prompt:** calls Pi's built-in `ctx.modelRegistry.classify()` (defaulting to TypeSafe Jev when configured in Pi's model registry, or any available classifier model) on top-level cards (`scope: root|L0` or `kind: capability`), pushing up to three pointers at `>= 0.75` confidence. Fails open within 500 ms.
+- **On each user or relay-triggered turn:** if remote classification is enabled for the project (`/context-router allow`), calls Pi's built-in `ctx.modelRegistry.classify()` (defaulting to TypeSafe Jev when configured in Pi's model registry, or any available classifier model) on top-level cards (`scope: root|L0` or `kind: capability`), pushing up to three pointers at `>= 0.75` confidence. Fails open within 500 ms.
+- **Per-project opt-in:** stored in `~/.pi/agent/context-router.json` (`remote: "allowlist" | "all" | "off"`, plus `allow` / `deny` paths). Run `/context-router allow`, `/context-router deny`, or `/context-router status` in Pi. File hints and `docs_read`/`docs_find` work even when remote classification is off.
 - **Explicit tools:** registers `docs_read(targets, depth?, max_tokens?, paths?)` and `docs_find(query)` so the agent pulls exact `#sections` or code `#regions` instead of whole files.
 
 ## Try it
