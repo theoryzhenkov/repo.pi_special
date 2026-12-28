@@ -208,3 +208,15 @@ it(
   },
   TIMEOUT_MS,
 );
+
+it(
+  "sends nothing to another classifier when the configured one is unknown, and says so",
+  async () => {
+    startPi({ PI_SPECIAL_CLASSIFIER: "other/model" });
+    await prompt("hello");
+    expect(jevCalls).toHaveLength(0);
+    expect(output).toContain("docs: classifier off: Pi has no classifier");
+    await prompt("/special status", "): classifier off: Pi has no classifier");
+  },
+  TIMEOUT_MS,
+);

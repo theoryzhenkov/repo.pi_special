@@ -91,27 +91,32 @@ export class JevClient implements DecisionModel {
 
 const questionId = (index: number) => `card_${index}`;
 
+/** `problem` says why there is no model although one was asked for. Neither is set when none is configured. */
+export type ResolvedModel = { model?: DecisionModel; problem?: string };
+
 /**
- * The classifier that `PI_SPECIAL_CLASSIFIER` names or the best one Pi has, else Jev over HTTP if a key for it is
- * set, else undefined.
+ * The classifier that `PI_SPECIAL_CLASSIFIER` names and no other, as prompts must not go to a provider nobody
+ * chose. Without that setting, the best one Pi has, else Jev over HTTP if a key for it is set.
  */
 export async function resolveDecisionModel(
   registry: ModelRegistry,
   env: Record<string, string | undefined>,
-): Promise<DecisionModel | undefined> {
+): Promise<ResolvedModel> {
   const spec = env.PI_SPECIAL_CLASSIFIER?.trim();
-  let model = spec ? lookupClassifierSpec(registry, spec) : undefined;
-  if (!model) {
-    const available = await registry.getAvailableOfType("classifier");
-    model =
-      available.find((m) => m.provider === "typesafe" && m.id === DEFAULT_MODEL) ??
-      available.find((m) => m.provider === "typesafe" && m.id === "jev-latest") ??
-      available.find((m) => m.provider === "typesafe") ??
-      available[0];
+  if (spec) {
+    const chosen = lookupClassifierSpec(registry, spec);
+    if (!chosen) return { problem: `classifier off: Pi has no classifier "${spec}" (PI_SPECIAL_CLASSIFIER)` };
+    return { model: piClassifier(registry, chosen) };
   }
-  if (model) return piClassifier(registry, model);
+  const available = await registry.getAvailableOfType("classifier");
+  const best =
+    available.find((m) => m.provider === "typesafe" && m.id === DEFAULT_MODEL) ??
+    available.find((m) => m.provider === "typesafe" && m.id === "jev-latest") ??
+    available.find((m) => m.provider === "typesafe") ??
+    available[0];
+  if (best) return { model: piClassifier(registry, best) };
   const jev = jevConfigFromEnv(env);
-  return jev ? new JevClient(jev) : undefined;
+  return jev ? { model: new JevClient(jev) } : {};
 }
 
 function lookupClassifierSpec(registry: ModelRegistry, spec: string) {

@@ -29,6 +29,8 @@ export default function piSpecial(pi: ExtensionAPI): void {
   let saved = "";
   let projectDir = "";
   let policyFile = "";
+  /** Why the classifier is off, if it is. */
+  let classifierOff: string | undefined;
   /** Hints from calls made inside another tool, such as codemode, by the ID of that tool's call. */
   const nestedHints = new Map<string, string[]>();
 
@@ -53,12 +55,15 @@ export default function piSpecial(pi: ExtensionAPI): void {
     policyFile = process.env.PI_SPECIAL_POLICY || policyPath(getAgentDir());
     const policy = loadPolicy(policyFile);
     const access = isRemoteAllowed(policy, projectDir);
-    const model = access.allowed ? await resolveDecisionModel(ctx.modelRegistry, process.env) : undefined;
+    const { model, problem } = access.allowed
+      ? await resolveDecisionModel(ctx.modelRegistry, process.env)
+      : { problem: access.reason };
+    classifierOff = problem;
     router = new Router({
       source: new SpecialSource(findRoots(ctx), process.env.SPECIAL_BIN || DEFAULT_SPECIAL_BIN),
       model,
     });
-    ctx.ui.setStatus(TYPE, access.allowed ? undefined : `docs: ${access.reason}`);
+    report(ctx, { ...(problem && { problem }) });
     restore(ctx);
   };
 
@@ -116,10 +121,10 @@ export default function piSpecial(pi: ExtensionAPI): void {
         );
         return;
       }
-      const policy = loadPolicy(policyFile);
-      const access = isRemoteAllowed(policy, projectDir);
+      // Another session may have changed the policy file, so take its current state.
+      await initRouter(ctx);
       ctx.ui.notify(
-        `pi-special (${projectDir}): ${access.allowed ? "enabled" : access.reason} [policy: ${policyFile}]`,
+        `pi-special (${projectDir}): ${classifierOff ?? "enabled"} [policy: ${policyFile}]`,
         "info",
       );
     },

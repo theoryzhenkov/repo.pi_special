@@ -32,7 +32,7 @@ pi -e ./src/pi-extension.ts
 | --- | --- | --- |
 | `SPECIAL_BIN` | the pinned binary in the Nix package, else `special` on `PATH` | Path to the SPECial v0.3 CLI binary |
 | `PLAYBOOK_DOCS` | `<pi agent dir>/docs`, if it has a `special.conf.toml` | Path to rendered Playbook SPECial v0.3 docs. Pi warns only when a path set here has no docs |
-| `PI_SPECIAL_CLASSIFIER` | auto (`typesafe/jev-1.16.0`, else `typesafe/jev-latest`, else any other `typesafe` classifier, else the first available one) | Prefer a specific `<provider>/<model>` classifier from Pi's model registry. An unknown one falls back to the default |
+| `PI_SPECIAL_CLASSIFIER` | auto (`typesafe/jev-1.16.0`, else `typesafe/jev-latest`, else any other `typesafe` classifier, else the first available one) | Use only this `<provider>/<model>` classifier from Pi's model registry. If Pi does not know it, the classifier stays off and the footer says so: prompts never go to another provider instead |
 | `PI_SPECIAL_POLICY` | `<pi agent dir>/pi-special.json` | Path to the policy file |
 | `JEV_API_KEY` / `TYPESAFE_API_KEY` | _(unset)_ | Optional direct `JevClient` fallback when no Pi classifier is configured |
 | `JEV_BASE_URL`, `JEV_MODEL` | `https://api.typesafe.ai`, `jev-1.16.0` | Settings of that fallback |
