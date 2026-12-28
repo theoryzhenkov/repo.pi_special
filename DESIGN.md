@@ -88,14 +88,6 @@ The binary comes from the `repo.nix_project` input, which also puts it into the 
 
 Environment variables are listed in the [README](README.md#configuration).
 
-## What the current Playbook docs lack
-
-I ran the router on a copy of today's Playbook docs with a v0.3 config added.
-
-- **File hints for languages do nothing yet.** None of the 32 docs has `code` globs. `languages/L1-rust` needs `code: ["**/*.rs"]`, and the other language guides need the same.
-- **There are only 8 top-level cards.** `page` and `subagents` have none, so no prompt can lead to them. They need cards with `kind: capability`.
-- **Summaries describe contents, not occasions.** The "Trigger" column in `AGENTS.md` says when a doc applies, which is what Jev is asked. Playbook could render it into the frontmatter as `when`, and the router could send it with the summary.
-
 ## Not tested
 
 No Jev key was available. The HTTP adapter was tested against a local server that follows TypeSafe's published schema, and never against Jev itself. The question's wording, the 0.75 threshold, and the 500 ms deadline are therefore starting points. An unauthenticated request to the API took about 135 ms from this machine, which includes connecting but no model time.
@@ -104,8 +96,9 @@ Restoring what was shown after a resume, a compaction, or `/tree` is tested in t
 
 ## Open questions and resolved defaults
 
-- **Classifier backend (resolved):** The Pi extension uses `ctx.modelRegistry.classify()` (preferring `typesafe/jev-1.16.0`, then `typesafe/jev-latest`, then any available classifier in Pi's registry, or `PI_SPECIAL_CLASSIFIER=<provider>/<model>`). Pi owns credentials, provider switching, and cost tracking. `JevClient` stays as an optional fallback (when `JEV_API_KEY` is explicitly set) and for a future standalone MCP server.
+- **Classifier backend (resolved):** The Pi extension uses `ctx.modelRegistry.classify()` (preferring `typesafe/jev-1.16.0`, then `typesafe/jev-latest`, then any available classifier in Pi's registry, or `PI_SPECIAL_CLASSIFIER=<provider>/<model>`). If Pi does not know the named one, the classifier stays off, so that prompts never reach a provider nobody chose. Pi owns credentials, provider switching, and cost tracking. `JevClient` stays as an optional fallback (when `JEV_API_KEY` is explicitly set) and for a future standalone MCP server.
 - **Data boundary (resolved):** Per-project opt-in via `~/.pi/agent/pi-special.json` (`/special allow|deny|status`, default `remote: "allowlist"`). Checked once on session start (zero per-turn overhead). Untrusted projects supply no project docs.
 - **Turn scope (resolved):** Routes both user prompts (`messageType === "user"`) and custom/relay-triggered turns (`messageType === "custom"`, excluding `pi-special`'s own messages).
 - **Repository name (resolved):** `repo.pi_special`, after the harness and the docs format it connects. It was `repo.context_router` before.
+- **Card wording (open):** Summaries describe contents, while the classifier is asked when a doc applies. Playbook could render the "Trigger" column of `AGENTS.md` into the frontmatter as `when`, and the router could send it with the summary.
 - **Calibration (next):** Label ~50 past prompts locally (kept outside this public repo in `drafts/eval/`) to tune the threshold cleanly without `AGENTS.md` doc-table contamination.
