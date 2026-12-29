@@ -66,7 +66,7 @@ Every selector returns the same `{ items, omitted, totalTokens }`. An item's `ad
 
 **`DecisionModel`** has one method: given a request and a list of cards, return a probability for each. The adapter for Pi's `modelRegistry.classify()` and `JevClient` both implement it with one yes/no question per card in a single request, the pattern TypeSafe documents for comparing one input with many records.
 
-**`Router`** owns the deadline (500 ms per prompt, 2 s for `docs_find`) and applies it even to a model that ignores cancellation. A timeout, an error, or a malformed answer means nothing is pushed and the footer says why. `docs_find` falls back to keywords and says so in its result.
+**`Router`** owns the deadline (5 s per prompt and for `docs_find`) and applies it even to a model that ignores cancellation. A timeout, an error, or a malformed answer means nothing is pushed and the footer says why. `docs_find` falls back to keywords and says so in its result.
 
 ## Packaging {#packaging}
 
@@ -88,7 +88,7 @@ Environment variables are listed in the [README](README.md#configuration).
 
 ## Not tested
 
-No Jev key was available. The HTTP adapter was tested against a local server that follows TypeSafe's published schema, and never against Jev itself. The question's wording, the 0.75 threshold, and the 500 ms deadline are therefore starting points. An unauthenticated request to the API took about 135 ms from this machine, which includes connecting but no model time.
+The question's wording and the 0.75 threshold are starting points to calibrate on real traffic.
 
 ## Open questions and resolved defaults
 

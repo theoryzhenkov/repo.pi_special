@@ -48,8 +48,8 @@ export class Router {
     this.#model = options.model;
     this.#threshold = options.threshold ?? 0.75;
     this.#maxCards = options.maxCards ?? DEFAULT_MAX_CARDS;
-    this.#promptDeadlineMs = options.promptDeadlineMs ?? 500;
-    this.#findDeadlineMs = options.findDeadlineMs ?? 2_000;
+    this.#promptDeadlineMs = options.promptDeadlineMs ?? 5_000;
+    this.#findDeadlineMs = options.findDeadlineMs ?? 5_000;
   }
 
   /** Points to every doc that governs a file the agent touched. Never calls the model. */
